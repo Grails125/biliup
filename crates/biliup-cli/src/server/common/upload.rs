@@ -2121,11 +2121,29 @@ async fn handle_message(msg: UploaderMessage) {
         result
     };
     let result = match &observation {
-        Some(task) => task.scope(handle).await,
-        None => handle.await,
+        Some(task) => {
+            let cancel = task.cancellation_token();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    info!(
+                        url = ctx.live_streamer().url,
+                        task_id = task.id(),
+                        "上传任务已被用户取消"
+                    );
+                    ctx.change_status(Stage::Upload, WorkerStatus::Idle).await;
+                    None
+                }
+                res = task.scope(handle) => Some(res),
+            }
+        }
+        None => Some(handle.await),
     };
     if let Some(guard) = guard {
-        guard.finish_result(&result);
+        match result {
+            Some(res) => guard.finish_result(&res),
+            None => guard.finish("cancelled", Some("用户已手动取消"), None),
+        }
     }
 }
 

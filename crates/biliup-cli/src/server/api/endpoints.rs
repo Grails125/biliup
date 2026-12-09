@@ -1314,10 +1314,16 @@ pub async fn post_uploads(
             fs::metadata(file).await.ok().map(|metadata| metadata.len()),
         ));
     }
+    let cancel_token = guard.cancellation_token();
     guard.observation().prepare_files(queued_files);
     tokio::spawn(async move {
-        let result = guard
-            .scope(async {
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                info!(template_id = upload_config.id, "页面上传任务已被用户取消");
+                None
+            }
+            res = guard.scope(async {
                 guard.observation().phase("initializing");
                 let (bilibili, videos) = upload(
                     upload_config
@@ -1347,14 +1353,20 @@ pub async fn post_uploads(
                     info!(template_id = upload_config.id, "通过页面上传成功");
                 }
                 Ok::<_, Report<AppError>>(())
-            })
-            .await;
-        guard.finish_result(&result);
-        if result.is_err() {
-            // Upload failures can wrap upstream response bodies containing
-            // short-lived upload authorization. Keep persistent Web logs free
-            // of those response bodies.
-            tracing::error!(template_id = upload_config.id, "页面上传失败");
+            }) => Some(res),
+        };
+        match result {
+            Some(res) => {
+                let err = res.is_err();
+                guard.finish_result(&res);
+                if err {
+                    // Upload failures can wrap upstream response bodies containing
+                    // short-lived upload authorization. Keep persistent Web logs free
+                    // of those response bodies.
+                    tracing::error!(template_id = upload_config.id, "页面上传失败");
+                }
+            }
+            None => guard.finish("cancelled", Some("用户已手动取消"), None),
         }
     });
 

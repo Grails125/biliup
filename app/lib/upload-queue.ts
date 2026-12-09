@@ -206,6 +206,21 @@ export function uploadTaskProgress(task: Pick<UploadQueueTask, 'bytes_confirmed'
     : `${formatUploadBytes(task.bytes_confirmed)} / ${formatUploadBytes(task.total_bytes)}（${Math.round(percent)}%）`
 }
 
+const TERMINAL_UPLOAD_STATES = new Set([
+  'succeeded',
+  'partial',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'unknown',
+  'paused',
+  'skipped',
+])
+
+export function isTerminalUploadState(state: string | null | undefined): boolean {
+  return !!state && TERMINAL_UPLOAD_STATES.has(state)
+}
+
 export async function fetchUploadQueue(filters: UploadQueueFilters): Promise<UploadQueuePage> {
   const query = new URLSearchParams()
   if (filters.source) query.set('source', filters.source)
@@ -219,6 +234,36 @@ export async function fetchUploadQueue(filters: UploadQueueFilters): Promise<Upl
 
 export async function fetchUploadQueueTask(id: string): Promise<UploadQueueTask> {
   const response = await apiFetch(`/v1/upload-queue/${encodeURIComponent(id)}`)
+  await handleResponse(response)
+  return response.json()
+}
+
+export async function cancelUploadQueueTask(id: string): Promise<UploadQueueTask> {
+  const response = await apiFetch(`/v1/upload-queue/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST',
+  })
+  await handleResponse(response)
+  return response.json()
+}
+
+export async function deleteUploadQueueTask(id: string): Promise<void> {
+  const response = await apiFetch(`/v1/upload-queue/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+  await handleResponse(response)
+}
+
+export async function clearUploadQueueTasks(params?: {
+  scope?: 'failed' | 'finished'
+  source?: string
+  state?: string
+}): Promise<{ deleted: number }> {
+  const query = new URLSearchParams()
+  if (params?.scope) query.set('scope', params.scope)
+  if (params?.source) query.set('source', params.source)
+  if (params?.state) query.set('state', params.state)
+  const suffix = query.toString() ? `?${query}` : ''
+  const response = await apiFetch(`/v1/upload-queue${suffix}`, { method: 'DELETE' })
   await handleResponse(response)
   return response.json()
 }

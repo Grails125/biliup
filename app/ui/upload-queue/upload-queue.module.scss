@@ -56,6 +56,7 @@
   border-radius: 6px;
 }
 .toolbar select:focus-visible { outline: 2px solid var(--semi-color-focus-border); outline-offset: 2px; }
+.toolbarActions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .polling { margin-left: auto; padding-bottom: 8px; color: var(--semi-color-text-3); font-size: 12px; }
 .groups { display: grid; gap: 26px; padding: 2px 0 12px; }
 .sourceGroup { container-type: inline-size; min-width: 0; }
@@ -179,7 +180,9 @@
 }
 /* All disclosure controls share the outer edge, independently of the length of the task body. */
 .sourceName { display: flex; align-items: center; gap: 10px; }
-.task > .detailToggle { grid-column: -2; grid-row: 1; justify-self: end; }
+.task > :is(.detailToggle, .rowActions) { grid-column: -2; grid-row: 1; justify-self: end; }
+.rowActions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: nowrap; }
+.actionBtn { height: 24px; padding-inline: 8px; font-size: 12px; }
 .fileDetails, .queueExtra { grid-column: 1 / -1; min-width: 0; }
 .queueExtra { display: grid; gap: 4px; }
 
@@ -313,5 +316,6 @@
   .toolbar label, .toolbar select { width: 100%; }
   .toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .toolbar select { min-width: 0; }
+  .toolbarActions { grid-column: 1 / -1; }
   .polling { grid-column: 1 / -1; padding: 0; }
 }

@@ -2,12 +2,13 @@
 import { useId, useState } from 'react'
 import Link from 'next/link'
 import useSWR from 'swr'
-import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers } from 'lucide-react'
-import { Tag } from '@douyinfe/semi-ui'
+import { Activity, ListOrdered, Hourglass, Clock3, TriangleAlert, History, CircleHelp, Radio, LayoutTemplate, Clapperboard, ExternalLink, FileVideo, ArrowRight, Route, Gauge, ChevronDown, Workflow, CircleCheck, CircleX, RotateCcw, Timer, Layers, Ban, Trash2 } from 'lucide-react'
+import { Button, Popconfirm, Tag, Toast } from '@douyinfe/semi-ui'
 import { recordingEditorHref } from '@/app/lib/workbench'
 import { formatSpan } from '@/app/lib/sessions'
 import {
-  fetchUploadQueueTask, averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
+  fetchUploadQueueTask, cancelUploadQueueTask, deleteUploadQueueTask, isTerminalUploadState,
+  averageFileSpeed, formatUploadBytes, formatUploadSpeed, laneLabels, uploadPercent, uploadPhaseLabels, uploadPhaseLabel,
   uploadSourceCards, uploadSourceLabels, uploadStateLabel, uploadStateMeta,
   type QueueLane, type UploadQueueFile, type UploadQueueTask, type UploadSource,
 } from '@/app/lib/upload-queue'
@@ -145,7 +146,56 @@ function FileRows({ task, files }: { task: UploadQueueTask; files: UploadQueueFi
   </div>
 }
 
-function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void }) {
+function TaskActionButton({ task, onChanged, onDeleted }: {
+  task: UploadQueueTask; onChanged?: () => unknown; onDeleted?: (id: string) => unknown
+}) {
+  const [busy, setBusy] = useState(false)
+  const terminal = isTerminalUploadState(task.state)
+
+  async function handleConfirm() {
+    if (busy) return
+    setBusy(true)
+    try {
+      if (terminal) {
+        await deleteUploadQueueTask(task.id)
+        Toast.success('记录已删除')
+        await onDeleted?.(task.id)
+      } else {
+        await cancelUploadQueueTask(task.id)
+        Toast.success('已发起取消')
+      }
+      await onChanged?.()
+    } catch (error) {
+      Toast.error({ content: error instanceof Error ? error.message : String(error), duration: 5 })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Popconfirm
+    title={terminal ? '确认删除此记录？' : '确认取消此上传任务？'}
+    content={terminal ? '仅移除队列历史记录，不会删除本地录像或 B 站已发布稿件。' : '将立即中断当前上传及排队调度，不会删除本地录像文件。'}
+    okType="danger"
+    onConfirm={() => void handleConfirm()}
+  >
+    <Button
+      size="small"
+      type={terminal ? 'danger' : 'warning'}
+      theme="light"
+      icon={terminal ? <Trash2 size={13} aria-hidden="true" /> : <Ban size={13} aria-hidden="true" />}
+      loading={busy}
+      disabled={busy}
+      className={styles.actionBtn}
+    >
+      {terminal ? '删除' : '取消'}
+    </Button>
+  </Popconfirm>
+}
+
+function TaskRow({ task, lane, expanded, onToggle, canManage, onChanged, onDeleted }: {
+  task: UploadQueueTask; lane: QueueLane; expanded: boolean; onToggle: () => void
+  canManage?: boolean; onChanged?: () => unknown; onDeleted?: (id: string) => unknown
+}) {
   const detailsId = useId()
   const detail = useSWR(expanded && task.files == null ? ['upload-task', task.id] as const : null,
     ([, id]) => fetchUploadQueueTask(id), { refreshInterval: 1000, dedupingInterval: 800 })
@@ -169,6 +219,10 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
   const manual = task.source === 'manual'
   const stackResult = manual && lane === 'attention'
   const detailsButton = <FileDetailsButton task={task} expanded={expanded} controls={detailsId} onToggle={onToggle} />
+  const actionButton = canManage && <TaskActionButton task={task} onChanged={onChanged} onDeleted={onDeleted} />
+  const rowControls = actionButton
+    ? <div className={styles.rowActions}>{detailsButton}{actionButton}</div>
+    : detailsButton
   const notes = (task.retries > 0 || task.next_retry_at != null || showProblem) && <div className={styles.note}>
     {showProblem && <span><TriangleAlert size={13} aria-hidden="true" />{problem}</span>}
     {task.next_retry_at != null && <span><Timer size={13} aria-hidden="true" />下次重试 <time dateTime={new Date(task.next_retry_at).toISOString()}>{dateTime(task.next_retry_at)}</time></span>}
@@ -229,9 +283,9 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
       {manual && !stackResult && notes && <div className={styles.actionInfo}>{notes}</div>}
     </div>}
     {stackResult ? <div className={styles.resultStack}>
-      {detailsButton}
+      {rowControls}
       {notes && <div className={styles.actionInfo}>{notes}</div>}
-    </div> : detailsButton}
+    </div> : rowControls}
     {queued && (transfer || notes) && <div className={styles.queueExtra}>{transfer}{notes}</div>}
     <div id={detailsId} className={styles.fileDetails} hidden={!expanded}>
       {expanded && <>
@@ -243,7 +297,9 @@ function TaskRow({ task, lane, expanded, onToggle }: { task: UploadQueueTask; la
   </article>
 }
 
-export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
+export function UploadTaskList({ tasks, canManage = false, onChanged, onDeleted }: {
+  tasks: UploadQueueTask[]; canManage?: boolean; onChanged?: () => unknown; onDeleted?: (id: string) => unknown
+}) {
   const [openTasks, setOpenTasks] = useState<Set<string>>(() => new Set())
   function toggle(id: string) {
     setOpenTasks(current => {
@@ -270,7 +326,7 @@ export function UploadTaskList({ tasks }: { tasks: UploadQueueTask[] }) {
                 : source === 'sync' ? <><small className={styles.columnHint}>分段动态</small><small className={styles.columnHint}>线路与传输</small></>
                 : source === 'manual' ? <><small className={styles.transferHeading}>文件 / 传输</small><small className={styles.issueHeading}>{lane === 'attention' ? '结果 / 异常' : '重试 / 异常'}</small></> : null}
             </div>
-            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} />)}
+            {rows.map(task => <TaskRow key={task.id} task={task} lane={lane} expanded={openTasks.has(task.id)} onToggle={() => toggle(task.id)} canManage={canManage} onChanged={onChanged} onDeleted={onDeleted} />)}
           </section>
         })}
       </section>)}

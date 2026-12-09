@@ -407,3 +407,169 @@ async fn queue_overview_counts_global_states_and_phases_across_filtered_pages() 
         );
     }
 }
+
+#[tokio::test]
+async fn cancel_sets_token_invokes_hook_persists_and_blocks_late_failure_overwrite() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let observations = UploadObservations::new(pool().await);
+    observations.initialize().await.unwrap();
+    let guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "cancellable",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let id = guard.observation().id().to_owned();
+    let token = guard.cancellation_token();
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_flag = hook_called.clone();
+    guard.set_on_cancel(move || {
+        hook_flag.store(true, Ordering::SeqCst);
+    });
+    guard.observation().phase("uploading");
+
+    let cancelled = observations.cancel(&id).await.unwrap();
+    assert_eq!(cancelled.task.state, "cancelled");
+    assert_eq!(cancelled.task.phase, "finished");
+    assert!(token.is_cancelled());
+    assert!(hook_called.load(Ordering::SeqCst));
+
+    // Late background failure updates must not overwrite manual cancellation.
+    guard.observation().phase("submitting");
+    guard.finish("failed", Some("late error"), None);
+    observations.flush().await;
+
+    let cached = observations.detail_cached(&id).unwrap();
+    assert_eq!(cached.task.state, "cancelled");
+    let db_row: String =
+        sqlx::query_scalar("SELECT state FROM upload_observation_tasks WHERE id=?")
+            .bind(&id)
+            .fetch_one(&observations.pool)
+            .await
+            .unwrap();
+    assert_eq!(db_row, "cancelled");
+}
+
+#[tokio::test]
+async fn cancel_rejects_succeeded_task_and_missing_id() {
+    let observations = UploadObservations::new(pool().await);
+    observations.initialize().await.unwrap();
+    let guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "done",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let id = guard.observation().id().to_owned();
+    guard.finish("succeeded", None, Some("BV1xx"));
+    observations.flush().await;
+
+    assert!(matches!(
+        observations.cancel(&id).await,
+        Err(QueueActionError::Conflict(_))
+    ));
+    assert!(matches!(
+        observations.cancel("non-existent-id").await,
+        Err(QueueActionError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn delete_rejects_active_task_and_removes_cancelled_from_cache_and_db() {
+    let observations = UploadObservations::new(pool().await);
+    observations.initialize().await.unwrap();
+    let guard = observations.register(NewTask {
+        source: "automatic",
+        scheduler_group: "automatic-pool",
+        title: "active",
+        streamer_name: Some("主播"),
+        session_id: None,
+        template_name: None,
+        fifo: true,
+    });
+    let id = guard.observation().id().to_owned();
+    let file = guard.observation().file("seg1.ts", Some(1024));
+    file.confirmed(1, 512);
+
+    assert!(matches!(
+        observations.delete(&id).await,
+        Err(QueueActionError::Conflict(_))
+    ));
+
+    observations.cancel(&id).await.unwrap();
+    observations.delete(&id).await.unwrap();
+    observations.flush().await;
+
+    assert!(observations.detail_cached(&id).is_none());
+    assert!(observations.detail(&id).await.unwrap().is_none());
+    let file_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM upload_observation_files WHERE task_id=?")
+            .bind(&id)
+            .fetch_one(&observations.pool)
+            .await
+            .unwrap();
+    assert_eq!(file_count, 0);
+}
+
+#[tokio::test]
+async fn clear_terminal_respects_scope_and_keeps_active_tasks() {
+    let observations = UploadObservations::new(pool().await);
+    observations.initialize().await.unwrap();
+
+    let active_guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "active",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let ok_guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "ok",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let fail_guard = observations.register(NewTask {
+        source: "manual",
+        scheduler_group: "manual",
+        title: "fail",
+        streamer_name: None,
+        session_id: None,
+        template_name: None,
+        fifo: false,
+    });
+    let active_id = active_guard.observation().id().to_owned();
+    let ok_id = ok_guard.observation().id().to_owned();
+    let fail_id = fail_guard.observation().id().to_owned();
+
+    active_guard.observation().phase("uploading");
+    ok_guard.finish("succeeded", None, Some("BV1ok"));
+    fail_guard.finish("failed", Some("err"), None);
+    observations.flush().await;
+
+    let deleted_failed = observations.clear_terminal("failed", None, None).await.unwrap();
+    assert_eq!(deleted_failed, 1);
+    assert!(observations.detail(&fail_id).await.unwrap().is_none());
+    assert!(observations.detail(&ok_id).await.unwrap().is_some());
+    assert!(observations.detail(&active_id).await.unwrap().is_some());
+
+    let deleted_finished = observations
+        .clear_terminal("finished", None, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted_finished, 1);
+    assert!(observations.detail(&ok_id).await.unwrap().is_none());
+    assert!(observations.detail(&active_id).await.unwrap().is_some());
+}

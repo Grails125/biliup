@@ -67,11 +67,17 @@ pub fn router(service_register: ServiceRegister) -> Router<()> {
         .route("/v1/files/reveal", post(crate::server::api::files::reveal))
         .route(
             "/v1/upload-queue",
-            get(crate::server::api::upload_queue::list),
+            get(crate::server::api::upload_queue::list)
+                .delete(crate::server::api::upload_queue::clear),
         )
         .route(
             "/v1/upload-queue/{id}",
-            get(crate::server::api::upload_queue::detail),
+            get(crate::server::api::upload_queue::detail)
+                .delete(crate::server::api::upload_queue::delete),
+        )
+        .route(
+            "/v1/upload-queue/{id}/cancel",
+            post(crate::server::api::upload_queue::cancel),
         )
         .route(
             "/v1/session-merge-candidates",

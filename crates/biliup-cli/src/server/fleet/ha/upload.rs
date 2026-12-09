@@ -338,6 +338,7 @@ pub(crate) async fn run_resume(
     match resume_input(&primary, &services, &job, started).await {
         Ok(found) => {
             primary.resume_ended(&job.key, found.ended_at);
+            let cancel_token = guard.cancellation_token();
             let observation = guard.observation();
             observation.template_name(Some(&found.config.template_name));
             let segments = futures::stream::iter(found.segments);
@@ -348,18 +349,32 @@ pub(crate) async fn run_resume(
                 &found.ctx,
                 &found.config,
             ));
-            let result = crate::server::common::upload::with_transfer_pool(
-                services.managers.upload_slots(),
-                work,
-            )
-            .await;
-            let telemetry_result = result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|error| format!("{error:#}"));
-            guard.finish_result(&telemetry_result);
-            if let Err(e) = result {
-                warn!(key = job.key, error = ?e, "HA：主机补投它那半没有做完");
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {
+                    warn!(key = job.key, "HA：主机补投任务已被用户取消");
+                    None
+                }
+                res = crate::server::common::upload::with_transfer_pool(
+                    services.managers.upload_slots(),
+                    work,
+                ) => Some(res),
+            };
+            match result {
+                None => {
+                    guard.finish("cancelled", Some("用户已手动取消"), None);
+                    primary.upload_failed(&job.key, "用户已手动取消");
+                }
+                Some(result) => {
+                    let telemetry_result = result
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| format!("{error:#}"));
+                    guard.finish_result(&telemetry_result);
+                    if let Err(e) = result {
+                        warn!(key = job.key, error = ?e, "HA：主机补投它那半没有做完");
+                    }
+                }
             }
         }
         Err(Missing::Skip(reason, detail)) => {

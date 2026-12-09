@@ -334,6 +334,8 @@ pub fn required_permission(method: &Method, route: &str, raw_path: &str) -> Opti
         {
             FileView
         }
+        "/v1/upload-queue" | "/v1/upload-queue/{id}" if method == Method::DELETE => UploadSubmit,
+        "/v1/upload-queue/{id}/cancel" if method == Method::POST => UploadSubmit,
         "/v1/files/reveal" if method == Method::POST => FileView,
         "/v1/session-merge-candidates" if get => ClipEdit,
         "/v1/session-groups"
@@ -621,6 +623,29 @@ mod tests {
             assert_eq!(of(Method::POST, route), Some(Permission::NodeManage));
             assert_eq!(of(Method::GET, route), None);
         }
+    }
+
+    #[test]
+    fn upload_queue_mutations_require_upload_submit() {
+        let of = |method: Method, route: &str| required_permission(&method, route, route);
+        assert_eq!(of(Method::GET, "/v1/upload-queue"), Some(Permission::FileView));
+        assert_eq!(
+            of(Method::GET, "/v1/upload-queue/{id}"),
+            Some(Permission::FileView)
+        );
+        assert_eq!(
+            of(Method::DELETE, "/v1/upload-queue"),
+            Some(Permission::UploadSubmit)
+        );
+        assert_eq!(
+            of(Method::DELETE, "/v1/upload-queue/{id}"),
+            Some(Permission::UploadSubmit)
+        );
+        assert_eq!(
+            of(Method::POST, "/v1/upload-queue/{id}/cancel"),
+            Some(Permission::UploadSubmit)
+        );
+        assert_eq!(of(Method::POST, "/v1/upload-queue"), None);
     }
 
     /// `export type <name> = 'a' | 'b'` 里的字符串字面量；单行或每行一个 `| 'x'` 都行。

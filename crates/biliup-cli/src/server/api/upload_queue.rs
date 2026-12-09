@@ -1,10 +1,12 @@
-//! Unified, read-only upload observations; access is registered as `file.view`.
+//! Upload queue observation and management endpoints.
+use crate::server::common::upload_observation::QueueActionError;
 use crate::server::infrastructure::service_register::ServiceRegister;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::json;
 
 #[derive(Default, Deserialize)]
 pub struct ListQuery {
@@ -14,6 +16,21 @@ pub struct ListQuery {
     pub offset: Option<usize>,
     #[serde(default)]
     pub include_files: bool,
+}
+#[derive(Default, Deserialize)]
+pub struct ClearQuery {
+    pub scope: Option<String>,
+    pub source: Option<String>,
+    pub state: Option<String>,
+}
+fn map_action_error(err: QueueActionError) -> Response {
+    match err {
+        QueueActionError::NotFound => (StatusCode::NOT_FOUND, "上传任务不存在").into_response(),
+        QueueActionError::Conflict(msg) => (StatusCode::CONFLICT, msg).into_response(),
+        QueueActionError::Db(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "操作上传任务记录失败").into_response()
+        }
+    }
 }
 pub async fn list(
     State(services): State<ServiceRegister>,
@@ -38,5 +55,31 @@ pub async fn detail(State(services): State<ServiceRegister>, Path(id): Path<Stri
         Ok(Some(task)) => Json(task).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, "上传任务不存在").into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "读取上传任务历史失败").into_response(),
+    }
+}
+pub async fn cancel(State(services): State<ServiceRegister>, Path(id): Path<String>) -> Response {
+    match services.upload_observations.cancel(&id).await {
+        Ok(task) => Json(task).into_response(),
+        Err(err) => map_action_error(err),
+    }
+}
+pub async fn delete(State(services): State<ServiceRegister>, Path(id): Path<String>) -> Response {
+    match services.upload_observations.delete(&id).await {
+        Ok(()) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Err(err) => map_action_error(err),
+    }
+}
+pub async fn clear(
+    State(services): State<ServiceRegister>,
+    Query(query): Query<ClearQuery>,
+) -> Response {
+    let scope = query.scope.as_deref().unwrap_or("finished");
+    match services
+        .upload_observations
+        .clear_terminal(scope, query.source.as_deref(), query.state.as_deref())
+        .await
+    {
+        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Err(err) => map_action_error(err),
     }
 }

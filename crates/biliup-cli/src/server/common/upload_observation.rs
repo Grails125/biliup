@@ -6,6 +6,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+const USER_CANCEL_REASON: &str = "用户已手动取消";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueActionError {
+    NotFound,
+    Conflict(&'static str),
+    Db(String),
+}
 
 tokio::task_local! { static ACTIVE_UPLOAD: TaskObservation; }
 const CACHED_TERMINAL_TASKS: usize = 500;
@@ -277,6 +287,8 @@ struct LiveTask {
     fifo: bool,
     pinned: u32,
     revision: u64,
+    cancel: CancellationToken,
+    on_cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 #[derive(Default)]
 struct Inner {
@@ -386,6 +398,8 @@ impl UploadObservations {
                         fifo: false,
                         pinned: 0,
                         revision: 0,
+                        cancel: CancellationToken::new(),
+                        on_cancel: None,
                     },
                 );
             }
@@ -449,6 +463,8 @@ impl UploadObservations {
                 fifo: new.fifo,
                 pinned: 0,
                 revision: 0,
+                cancel: CancellationToken::new(),
+                on_cancel: None,
             },
         );
         inner.dirty.insert(id.clone());
@@ -476,6 +492,9 @@ impl UploadObservations {
     fn update(&self, id: &str, edit: impl FnOnce(&mut LiveTask)) {
         let mut inner = lock(&self.inner);
         if let Some(task) = inner.tasks.get_mut(id) {
+            if task.cancel.is_cancelled() && task.detail.task.state == "cancelled" {
+                return;
+            }
             edit(task);
             task.detail.task.updated_at = now();
             task.revision += 1;
@@ -496,6 +515,7 @@ impl UploadObservations {
         *order += 1;
         let next_order = *order;
         if let Some(task) = inner.tasks.get_mut(id) {
+            task.cancel = CancellationToken::new();
             task.detail.task.order = next_order;
             task.detail.task.state = "queued".into();
             task.detail.task.phase = "waiting_slot".into();
@@ -506,6 +526,290 @@ impl UploadObservations {
             inner.dirty.insert(id.into());
         }
         self.wake.notify_one();
+    }
+    fn cancellation_token(&self, id: &str) -> CancellationToken {
+        let inner = lock(&self.inner);
+        match inner.tasks.get(id) {
+            Some(task) => task.cancel.clone(),
+            None => CancellationToken::new(),
+        }
+    }
+    fn set_on_cancel(&self, id: &str, hook: impl FnOnce() + Send + 'static) {
+        let mut hook = Some(Box::new(hook) as Box<dyn FnOnce() + Send>);
+        {
+            let mut inner = lock(&self.inner);
+            if let Some(task) = inner.tasks.get_mut(id) {
+                if task.cancel.is_cancelled() {
+                    // Already cancelled before registration; run immediately outside lock.
+                } else {
+                    task.on_cancel = hook.take();
+                }
+            } else {
+                hook = None;
+            }
+        }
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    pub async fn cancel(&self, id: &str) -> Result<TaskDetail, QueueActionError> {
+        enum MemLookup {
+            Found {
+                detail: TaskDetail,
+                token: Option<CancellationToken>,
+                hook: Option<Box<dyn FnOnce() + Send>>,
+            },
+            Conflict,
+            Missing,
+        }
+        let lookup = {
+            let mut inner = lock(&self.inner);
+            let positions = queue_positions(&inner.tasks);
+            if let Some(task) = inner.tasks.get_mut(id) {
+                if terminal(&task.detail.task.state) {
+                    if task.detail.task.state == "cancelled" {
+                        MemLookup::Found {
+                            detail: TaskDetail {
+                                task: snapshot_task(task, positions.get(id).copied()),
+                                files: task.detail.files.clone(),
+                                processing_history: task.detail.processing_history.clone(),
+                                publications: task.detail.publications.clone(),
+                            },
+                            token: None,
+                            hook: None,
+                        }
+                    } else {
+                        MemLookup::Conflict
+                    }
+                } else {
+                    task.open_ended = false;
+                    mark_detail_cancelled(&mut task.detail, false, now());
+                    task.revision += 1;
+                    let token = task.cancel.clone();
+                    let hook = task.on_cancel.take();
+                    let detail = TaskDetail {
+                        task: snapshot_task(task, None),
+                        files: task.detail.files.clone(),
+                        processing_history: task.detail.processing_history.clone(),
+                        publications: task.detail.publications.clone(),
+                    };
+                    inner.dirty.insert(id.to_owned());
+                    MemLookup::Found {
+                        detail,
+                        token: Some(token),
+                        hook,
+                    }
+                }
+            } else {
+                MemLookup::Missing
+            }
+        };
+        match lookup {
+            MemLookup::Conflict => return Err(QueueActionError::Conflict("任务已结束，无法取消")),
+            MemLookup::Found {
+                detail,
+                token,
+                hook,
+            } => {
+                if let Some(token) = token {
+                    token.cancel();
+                }
+                if let Some(hook) = hook {
+                    hook();
+                }
+                self.wake.notify_one();
+                self.flush().await;
+                return Ok(detail);
+            }
+            MemLookup::Missing => {}
+        }
+
+        // Not in memory cache: inspect SQLite row.
+        let _flush = self.flush.lock().await;
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT state, snapshot FROM upload_observation_tasks WHERE id=?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        let Some((state, snapshot)) = row else {
+            return Err(QueueActionError::NotFound);
+        };
+        let mut detail: TaskDetail =
+            serde_json::from_str(&snapshot).map_err(|e| QueueActionError::Db(e.to_string()))?;
+        detail.task.file_rate_basis = file_rate_basis(&detail.files);
+        if terminal(&state) {
+            if state == "cancelled" {
+                return Ok(detail);
+            }
+            return Err(QueueActionError::Conflict("任务已结束，无法取消"));
+        }
+        let updated_at = now();
+        mark_detail_cancelled(&mut detail, false, updated_at);
+        let serialized =
+            serde_json::to_string(&detail).map_err(|e| QueueActionError::Db(e.to_string()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        sqlx::query(
+            "UPDATE upload_observation_tasks SET state='cancelled',updated_at=?,snapshot=? WHERE id=?",
+        )
+        .bind(updated_at)
+        .bind(serialized)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        for file in &detail.files {
+            sqlx::query("UPDATE upload_observation_files SET snapshot=? WHERE id=?")
+                .bind(serde_json::to_string(file).expect("upload file is serializable"))
+                .bind(&file.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        Ok(detail)
+    }
+    pub async fn delete(&self, id: &str) -> Result<(), QueueActionError> {
+        let _flush = self.flush.lock().await;
+        let existed_in_mem = {
+            let mut inner = lock(&self.inner);
+            if let Some(task) = inner.tasks.get(id) {
+                if !terminal(&task.detail.task.state) {
+                    return Err(QueueActionError::Conflict("进行中的任务请先取消后再删除"));
+                }
+                inner.tasks.remove(id);
+                inner.dirty.remove(id);
+                true
+            } else {
+                false
+            }
+        };
+        if !existed_in_mem {
+            let state: Option<String> =
+                sqlx::query_scalar("SELECT state FROM upload_observation_tasks WHERE id=?")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| QueueActionError::Db(e.to_string()))?;
+            let Some(state) = state else {
+                return Err(QueueActionError::NotFound);
+            };
+            if !terminal(&state) {
+                return Err(QueueActionError::Conflict("进行中的任务请先取消后再删除"));
+            }
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        sqlx::query("DELETE FROM upload_observation_files WHERE task_id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        let res = sqlx::query("DELETE FROM upload_observation_tasks WHERE id=?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        if !existed_in_mem && res.rows_affected() == 0 {
+            return Err(QueueActionError::NotFound);
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+    pub async fn clear_terminal(
+        &self,
+        scope: &str,
+        source: Option<&str>,
+        state: Option<&str>,
+    ) -> Result<u64, QueueActionError> {
+        let states: Vec<&str> = match state.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(specific) => {
+                if !terminal(specific) {
+                    return Err(QueueActionError::Conflict("只能批量清理已结束状态的任务"));
+                }
+                vec![specific]
+            }
+            None => match scope.trim() {
+                "failed" => vec!["failed", "interrupted", "unknown", "cancelled"],
+                "finished" | "" => vec![
+                    "succeeded",
+                    "partial",
+                    "failed",
+                    "cancelled",
+                    "interrupted",
+                    "unknown",
+                    "paused",
+                    "skipped",
+                ],
+                _ => return Err(QueueActionError::Conflict("不支持的清理范围")),
+            },
+        };
+        let source = source.map(str::trim).filter(|s| !s.is_empty());
+        // Flush pending terminal transitions first so SQLite and memory agree under `_flush`.
+        self.flush().await;
+        let _flush = self.flush.lock().await;
+        {
+            let mut inner = lock(&self.inner);
+            let remove_ids: Vec<String> = inner
+                .tasks
+                .iter()
+                .filter(|(_, task)| {
+                    task.detail.task.source != "processing"
+                        && source.is_none_or(|s| task.detail.task.source == s)
+                        && states.contains(&task.detail.task.state.as_str())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in remove_ids {
+                inner.tasks.remove(&id);
+                inner.dirty.remove(&id);
+            }
+        }
+        let placeholders = vec!["?"; states.len()].join(",");
+        let files_sql = format!(
+            "DELETE FROM upload_observation_files WHERE task_id IN (SELECT id FROM upload_observation_tasks WHERE source != 'processing' AND (? IS NULL OR source=?) AND state IN ({placeholders}))"
+        );
+        let tasks_sql = format!(
+            "DELETE FROM upload_observation_tasks WHERE source != 'processing' AND (? IS NULL OR source=?) AND state IN ({placeholders})"
+        );
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        let mut q_files = sqlx::query(&files_sql).bind(source).bind(source);
+        for st in &states {
+            q_files = q_files.bind(*st);
+        }
+        q_files
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        let mut q_tasks = sqlx::query(&tasks_sql).bind(source).bind(source);
+        for st in &states {
+            q_tasks = q_tasks.bind(*st);
+        }
+        let res = q_tasks
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| QueueActionError::Db(e.to_string()))?;
+        self.wake.notify_one();
+        Ok(res.rows_affected())
     }
     fn pin(&self, id: &str, delta: i32) {
         let mut inner = lock(&self.inner);
@@ -875,6 +1179,20 @@ impl TaskObservation {
     pub fn id(&self) -> &str {
         &self.id
     }
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.registry
+            .upgrade()
+            .map(|registry| registry.cancellation_token(&self.id))
+            .unwrap_or_default()
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation_token().is_cancelled()
+    }
+    pub fn set_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.set_on_cancel(&self.id, hook);
+        }
+    }
     pub async fn published_parts(
         &self,
         session: i64,
@@ -1151,11 +1469,11 @@ impl TaskObservation {
         }
     }
 }
-fn recalculate(task: &mut LiveTask) {
-    let files = &task.detail.files;
-    let view = &mut task.detail.task;
+fn recalculate_detail(detail: &mut TaskDetail, open_ended: bool) {
+    let files = &detail.files;
+    let view = &mut detail.task;
     view.bytes_confirmed = files.iter().map(|file| file.bytes_confirmed).sum();
-    view.total_bytes = if task.open_ended || files.is_empty() {
+    view.total_bytes = if open_ended || files.is_empty() {
         None
     } else {
         files
@@ -1169,6 +1487,35 @@ fn recalculate(task: &mut LiveTask) {
         .filter(|file| file.state == "succeeded")
         .count() as u32;
     view.files_failed = files.iter().filter(|file| file.state == "failed").count() as u32;
+}
+fn recalculate(task: &mut LiveTask) {
+    recalculate_detail(&mut task.detail, task.open_ended);
+}
+fn mark_detail_cancelled(detail: &mut TaskDetail, open_ended: bool, updated_at: i64) {
+    for file in &mut detail.files {
+        if !terminal(&file.state) {
+            file.state = "cancelled".into();
+            file.error = Some(USER_CANCEL_REASON.into());
+        }
+    }
+    recalculate_detail(detail, open_ended);
+    let view = &mut detail.task;
+    view.state = "cancelled".into();
+    view.phase = "finished".into();
+    view.error = Some(USER_CANCEL_REASON.into());
+    view.next_retry_at = None;
+    view.speed_bytes_per_sec = 0.0;
+    view.queue_position = None;
+    view.updated_at = updated_at;
+    if let Some(progress) = view
+        .processing
+        .as_mut()
+        .filter(|progress| progress.state == "running")
+    {
+        progress.state = "interrupted".into();
+        progress.finished_at = Some(updated_at);
+        progress.error = Some(USER_CANCEL_REASON.into());
+    }
 }
 /// A native processing attempt has its own outcome, independent of later upload failures.
 pub struct ProcessingObservation {
@@ -1389,6 +1736,15 @@ impl std::fmt::Debug for TaskGuard {
 impl TaskGuard {
     pub fn observation(&self) -> TaskObservation {
         self.observation.clone()
+    }
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.observation.cancellation_token()
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.observation.is_cancelled()
+    }
+    pub fn set_on_cancel(&self, hook: impl FnOnce() + Send + 'static) {
+        self.observation.set_on_cancel(hook);
     }
     pub fn pin(&mut self) {
         if self.pinned {

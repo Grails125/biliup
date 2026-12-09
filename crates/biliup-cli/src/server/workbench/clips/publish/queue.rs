@@ -351,8 +351,8 @@ pub struct ClipPublisher {
     session_admission: tokio::sync::Mutex<()>,
     #[cfg(test)]
     session_admission_attempts: Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
-    queue: Mutex<Queue>,
-    wake: Notify,
+    queue: Arc<Mutex<Queue>>,
+    wake: Arc<Notify>,
     next_id: AtomicU64,
 }
 
@@ -388,8 +388,8 @@ impl ClipPublisher {
             session_admission: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             session_admission_attempts: Mutex::new(None),
-            queue: Mutex::new(Queue::default()),
-            wake: Notify::new(),
+            queue: Arc::new(Mutex::new(Queue::default())),
+            wake: Arc::new(Notify::new()),
             next_id: AtomicU64::new(1),
         }
     }
@@ -488,6 +488,7 @@ impl ClipPublisher {
             created_at: now,
             updated_at: now,
         };
+        let job_id = view.id;
         let observation = self.observations.as_ref().map(|observations| {
             let mut observation = observations.register(NewTask {
                 source: "clip",
@@ -499,6 +500,21 @@ impl ClipPublisher {
                 fifo: true,
             });
             observation.pin();
+            let queue_ref = Arc::clone(&self.queue);
+            let wake_ref = Arc::clone(&self.wake);
+            observation.set_on_cancel(move || {
+                let mut queue = lock(&queue_ref);
+                if let Some(index) = queue.jobs.iter().position(|j| j.view.id == job_id) {
+                    if queue.jobs[index].view.state == JobState::Running {
+                        queue.jobs[index].view.cancelling = true;
+                        queue.jobs[index].view.detail = "正在取消".into();
+                        queue.jobs[index].view.updated_at = now_ms();
+                    } else {
+                        queue.jobs.remove(index);
+                        wake_ref.notify_one();
+                    }
+                }
+            });
             observation
         });
         queue.jobs.push(Job {
@@ -788,7 +804,12 @@ impl ClipPublisher {
             .and_then(|job| job.observation.as_ref().map(|guard| guard.observation()));
 
         if let Some(observation) = &observation {
-            observation.scope(self.run_inner(id)).await
+            let cancel = observation.cancellation_token();
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Outcome::Cancelled,
+                outcome = observation.scope(self.run_inner(id)) => outcome,
+            }
         } else {
             self.run_inner(id).await
         }

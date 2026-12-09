@@ -222,7 +222,7 @@ pub async fn submit(pool: ConnectionPool, jobs: Arc<RenderJobs>, observations: A
         if matches!(previous.state.as_str(),"succeeded"|"unknown")&&!input.confirm_previous{return Err(Error::Conflict("请先核实已有投稿，再确认是否重新投稿".into()))}
     }
     let guard=observations.register(NewTask{source:"manual",scheduler_group:"manual",title:&studio.title,streamer_name:(!output.info.name.is_empty()).then_some(output.info.name.as_str()),session_id:output.session,template_name:Some(&template.template_name),fifo:false});
-    let observation=guard.observation();let task_id=observation.id().to_owned();
+    let observation=guard.observation();let cancel_token=guard.cancellation_token();let task_id=observation.id().to_owned();
     observation.prepare_files([(file_name,file_bytes)]);
     sqlx::query("UPDATE output_publications SET state='uploading',task_id=?,updated_at=? WHERE id=?")
         .bind(&task_id).bind(now_ms()).bind(&input.draft).execute(&mut *tx).await?;
@@ -232,31 +232,39 @@ pub async fn submit(pool: ConnectionPool, jobs: Arc<RenderJobs>, observations: A
     let receipt=Receipt{id:input.draft.clone(),state:"uploading".into(),task_id:Some(task_id),bvid:None,error:None,updated_at:now_ms()};
     // No await between commit and spawn: a disconnected HTTP response still has one worker.
     tokio::spawn(async move {
-        let result=guard.scope(async {
-            observation.phase("initializing");
-            let connection=backend.connect(&template).await?;
-            let mut video=connection.upload(&output.path,&|_|true).await?;
-            video.title=Some(studio.title.clone());studio.videos=vec![video];
-            if let Some(bytes)=cover_bytes {
-                observation.phase("cover");
-                let path=tempfile::Builder::new().prefix("biliup-cover-").suffix(".jpg").tempfile()
-                    .map_err(|_|Failure::Other("无法准备投稿封面".into()))?.into_temp_path();
-                tokio::fs::write(&path,&bytes).await.map_err(|_|Failure::Other("无法准备投稿封面".into()))?;
-                studio.cover=connection.cover(&path).await?;
+        let result=tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => None,
+            res = guard.scope(async {
+                observation.phase("initializing");
+                let connection=backend.connect(&template).await?;
+                let mut video=connection.upload(&output.path,&|_|true).await?;
+                video.title=Some(studio.title.clone());studio.videos=vec![video];
+                if let Some(bytes)=cover_bytes {
+                    observation.phase("cover");
+                    let path=tempfile::Builder::new().prefix("biliup-cover-").suffix(".jpg").tempfile()
+                        .map_err(|_|Failure::Other("无法准备投稿封面".into()))?.into_temp_path();
+                    tokio::fs::write(&path,&bytes).await.map_err(|_|Failure::Other("无法准备投稿封面".into()))?;
+                    studio.cover=connection.cover(&path).await?;
+                }
+                if let Some(problem)=problem(&studio){return Err(Failure::Other(problem))}
+                sqlx::query("UPDATE output_publications SET state='submitting',updated_at=? WHERE id=? AND state='uploading'")
+                    .bind(now_ms()).bind(&input.draft).execute(&pool).await.map_err(|_|Failure::Other("无法保存投稿状态，尚未提交稿件".into()))?;
+                connection.submit(&studio).await
+            }) => Some(res),
+        };
+        let (pub_state,obs_state,error,bvid)=match result {
+            None => ("failed","cancelled",Some("用户已手动取消".to_owned()),None),
+            Some(Ok(submitted)) => ("succeeded","succeeded",None,(!submitted.bvid.is_empty()).then_some(submitted.bvid)),
+            Some(Err(error)) => {
+                let s=if matches!(&error,Failure::Unknown(_)){"unknown"}else{"failed"};
+                (s,s,Some(scrub(error.message())),None)
             }
-            if let Some(problem)=problem(&studio){return Err(Failure::Other(problem))}
-            sqlx::query("UPDATE output_publications SET state='submitting',updated_at=? WHERE id=? AND state='uploading'")
-                .bind(now_ms()).bind(&input.draft).execute(&pool).await.map_err(|_|Failure::Other("无法保存投稿状态，尚未提交稿件".into()))?;
-            connection.submit(&studio).await
-        }).await;
-        let (state,error,bvid)=match result {
-            Ok(submitted) => ("succeeded",None,(!submitted.bvid.is_empty()).then_some(submitted.bvid)),
-            Err(error) => (if matches!(&error,Failure::Unknown(_)){"unknown"}else{"failed"},Some(scrub(error.message())),None),
         };
         let saved=sqlx::query("UPDATE output_publications SET state=?,error=?,bvid=?,updated_at=? WHERE id=?")
-            .bind(state).bind(&error).bind(&bvid).bind(now_ms()).bind(&input.draft).execute(&pool).await;
+            .bind(pub_state).bind(&error).bind(&bvid).bind(now_ms()).bind(&input.draft).execute(&pool).await;
         if saved.is_err(){tracing::error!(publication=%input.draft,"无法保存成片投稿结果，请核实 B 站稿件管理");}
-        guard.finish(state,error.as_deref(),bvid.as_deref());
+        guard.finish(obs_state,error.as_deref(),bvid.as_deref());
         observations.flush().await;
     });
     Ok(receipt)

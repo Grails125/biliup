@@ -108,16 +108,34 @@ pub(crate) async fn run_sync_pipeline(
     ctx.change_status(Stage::Upload, WorkerStatus::Pending)
         .await;
     let result = if let Some(guard) = &guard {
-        guard
-            .scope(run_inner(
+        let cancel_token = guard.cancellation_token();
+        let run_token = token.child_token();
+        let watcher_cancel = cancel_token.clone();
+        let watcher_target = run_token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = watcher_cancel.cancelled() => watcher_target.cancel(),
+                _ = watcher_target.cancelled() => {},
+            }
+        });
+        let res = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                let _ = downloader.stop().await;
+                info!(url = ctx.live_streamer().url, "边录边传上传任务已被用户取消");
+                Ok(DownloadStatus::StreamEnded)
+            }
+            res = guard.scope(run_inner(
                 downloader,
-                token,
+                run_token.clone(),
                 ctx,
                 download_config,
                 &upload_config,
                 session,
-            ))
-            .await
+            )) => res,
+        };
+        run_token.cancel();
+        res
     } else {
         run_inner(
             downloader,
@@ -131,11 +149,15 @@ pub(crate) async fn run_sync_pipeline(
     };
     ctx.change_status(Stage::Upload, WorkerStatus::Idle).await;
     if let Some(guard) = guard {
-        let telemetry_result = result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|error| format!("{error:#}"));
-        guard.finish_result(&telemetry_result);
+        if guard.is_cancelled() {
+            guard.finish("cancelled", Some("用户已手动取消"), None);
+        } else {
+            let telemetry_result = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| format!("{error:#}"));
+            guard.finish_result(&telemetry_result);
+        }
     }
     result
 }

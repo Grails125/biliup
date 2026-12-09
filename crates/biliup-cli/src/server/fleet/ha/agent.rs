@@ -678,6 +678,7 @@ impl Standby {
                 )
             })
             .collect();
+        let cancel_token = guard.cancellation_token();
         let work = async {
             match &append {
                 None => {
@@ -692,11 +693,22 @@ impl Standby {
                 }
             }
         };
-        let result = crate::server::common::upload::with_transfer_pool(
-            self.services.managers.upload_slots(),
-            work,
-        )
-        .await;
+        let result = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                info!(id, "HA：备机投稿任务已被用户取消");
+                None
+            }
+            res = crate::server::common::upload::with_transfer_pool(
+                self.services.managers.upload_slots(),
+                work,
+            ) => Some(res),
+        };
+        let Some(result) = result else {
+            guard.finish("cancelled", Some("用户已手动取消"), None);
+            self.update(|core, now| core.upload_failed(now, &id, "用户已手动取消"));
+            return;
+        };
         match &result {
             Ok(Submitted::Done { bvid, .. }) => guard.finish("succeeded", None, Some(bvid)),
             Ok(Submitted::Fenced) => guard.finish("cancelled", None, None),

@@ -1,14 +1,14 @@
 'use client'
 import { Suspense, useState } from 'react'
-import {useSearchParams} from 'next/navigation'
+import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import useSWR from 'swr'
-import { Button, Spin } from '@douyinfe/semi-ui'
+import { Button, Popconfirm, Spin, Toast } from '@douyinfe/semi-ui'
 import { IconCloudStroked } from '@douyinfe/semi-icons'
 import PageHeader from '../components/PageHeader'
 import { useMe } from '@/app/lib/use-me'
 import {
-  fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, uploadSourceLabels, type UploadQueueSummary,
+  clearUploadQueueTasks, fetchUploadQueue, fetchUploadQueueTask, formatUploadSpeed, uploadSourceLabels, type UploadQueueSummary,
 } from '@/app/lib/upload-queue'
 import { UploadTaskList } from '@/app/ui/upload-queue/UploadTaskList'
 import styles from '@/app/ui/upload-queue/upload-queue.module.scss'
@@ -20,12 +20,15 @@ export default function UploadQueuePage() {
   return <Suspense><UploadQueueContent/></Suspense>
 }
 function UploadQueueContent() {
+  const router = useRouter()
   const params=useSearchParams(),focusedTask=params.get('task')
   const { can } = useMe()
   const canView = can('file.view')
+  const canManage = can('upload.submit')
   const [source, setSource] = useState('')
   const [state, setState] = useState('')
   const [offset, setOffset] = useState(0)
+  const [clearingScope, setClearingScope] = useState<'failed' | 'finished' | null>(null)
   const queue = useSWR(canView && !focusedTask ? ['upload-queue', source, state, offset] as const : null,
     ([, source, state, offset]) => fetchUploadQueue({ source, state, limit: PAGE_SIZE, offset }),
     { refreshInterval: 1000, dedupingInterval: 800 })
@@ -37,6 +40,21 @@ function UploadQueueContent() {
   const changeState = (value: string) => { setState(value); setOffset(0) }
   const tasks = focusedTask ? (focus.data ? [focus.data] : []) : queue.data?.tasks ?? []
   const total = focusedTask ? tasks.length : queue.data?.total ?? 0
+
+  async function clearQueue(scope: 'failed' | 'finished') {
+    if (clearingScope) return
+    setClearingScope(scope)
+    try {
+      const { deleted } = await clearUploadQueueTasks({ scope, source: source || undefined })
+      Toast.success(deleted > 0 ? `已清理 ${deleted} 条记录` : '没有符合条件的已结束记录')
+      setOffset(0)
+      await mutate()
+    } catch (error) {
+      Toast.error({ content: error instanceof Error ? error.message : String(error), duration: 5 })
+    } finally {
+      setClearingScope(null)
+    }
+  }
 
   return <>
     <PageHeader icon={<IconCloudStroked size="large" />} title="上传队列" />
@@ -65,11 +83,33 @@ function UploadQueueContent() {
               <option value="unknown">结果未知</option><option value="cancelled">已取消</option><option value="paused">已暂停</option>
               <option value="skipped">未投稿</option>
             </select></label>
+            {canManage && <div className={styles.toolbarActions}>
+              <Popconfirm
+                title="清理失败与异常记录？"
+                content="将删除当前来源下所有“失败 / 已中断 / 结果未知 / 已取消”的队列记录，不删除本地文件。"
+                okType="danger"
+                onConfirm={() => void clearQueue('failed')}
+              >
+                <Button size="small" type="warning" theme="light" loading={clearingScope === 'failed'} disabled={clearingScope !== null}>
+                  清理失败/异常
+                </Button>
+              </Popconfirm>
+              <Popconfirm
+                title="清空全部已结束记录？"
+                content="将删除当前来源下所有已结束任务（含成功记录），进行中任务不受影响。"
+                okType="danger"
+                onConfirm={() => void clearQueue('finished')}
+              >
+                <Button size="small" type="danger" theme="light" loading={clearingScope === 'finished'} disabled={clearingScope !== null}>
+                  清空已结束
+                </Button>
+              </Popconfirm>
+            </div>}
             </>}<span className={styles.polling}>{connectionError ? '等待重新连接' : '自动更新'}</span>
           </div>
 
           {!data && loading ? <div className={styles.loading}><Spin /><span>正在读取上传队列…</span></div>
-            : tasks.length > 0 ? <UploadTaskList tasks={tasks} />
+            : tasks.length > 0 ? <UploadTaskList tasks={tasks} canManage={canManage} onChanged={() => mutate()} onDeleted={focusedTask ? () => router.push('/upload-queue') : undefined} />
               : data ? <div className={styles.empty}><strong>当前没有上传任务</strong><span>调整来源或状态筛选，或等待新投稿任务进入队列。</span></div>
                 : connectionError ? <div className={styles.empty}>暂时无法读取上传队列。</div>
                   : <div className={styles.loading}><Spin /></div>}

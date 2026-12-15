@@ -7,7 +7,7 @@ use crate::server::errors::{AppError, AppResult};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::time::SystemTime;
 use tracing::{info, warn};
@@ -331,6 +331,16 @@ impl TsTimelineRepairer {
     }
 }
 
+fn read_non_eintr(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match file.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Returns `true` if `path` looks like an MPEG-TS file (`.ts`/`.m2ts` extension
 /// and valid `0x47` sync bytes at offset 0 and 188).
 pub(crate) fn is_mpeg_ts_file(path: &Path) -> std::io::Result<bool> {
@@ -343,7 +353,14 @@ pub(crate) fn is_mpeg_ts_file(path: &Path) -> std::io::Result<bool> {
     }
     let mut file = File::open(path)?;
     let mut head = [0u8; PACKET_SIZE * 2];
-    let n = file.read(&mut head)?;
+    let mut n = 0usize;
+    while n < head.len() {
+        let r = read_non_eintr(&mut file, &mut head[n..])?;
+        if r == 0 {
+            break;
+        }
+        n += r;
+    }
     if n < PACKET_SIZE {
         return Ok(false);
     }
@@ -353,8 +370,7 @@ pub(crate) fn is_mpeg_ts_file(path: &Path) -> std::io::Result<bool> {
 /// Fast read-only sequential scan of an MPEG-TS file to detect timestamp jumps,
 /// duplicate/non-monotonic DTS, or discontinuity flags.
 pub(crate) fn inspect_ts_file(path: &Path) -> std::io::Result<TsInspection> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, file);
+    let mut file = File::open(path)?;
     let mut inspection = TsInspection::default();
 
     let mut raw_ref: Option<i64> = None;
@@ -366,10 +382,14 @@ pub(crate) fn inspect_ts_file(path: &Path) -> std::io::Result<TsInspection> {
     let mut synced = false;
 
     loop {
-        let n = reader.read(&mut buf[leftover..])?;
+        let n = read_non_eintr(&mut file, &mut buf[leftover..])?;
         let total = leftover + n;
         if total < PACKET_SIZE {
-            break;
+            if n == 0 {
+                break;
+            }
+            leftover = total;
+            continue;
         }
         let start = if !synced {
             synced = true;
@@ -456,10 +476,8 @@ pub(crate) fn inspect_ts_file(path: &Path) -> std::io::Result<TsInspection> {
     Ok(inspection)
 }
 
-fn stream_repair_file(src: &Path, dst: &Path) -> std::io::Result<ChunkRepairStats> {
-    let input = File::open(src)?;
-    let mut reader = BufReader::with_capacity(IO_BUF_SIZE, input);
-    let output = File::create(dst)?;
+fn stream_repair_file(src: &Path, output: File) -> std::io::Result<ChunkRepairStats> {
+    let mut input = File::open(src)?;
     let mut writer = BufWriter::with_capacity(IO_BUF_SIZE, output);
 
     let mut repairer = TsTimelineRepairer::new();
@@ -470,10 +488,14 @@ fn stream_repair_file(src: &Path, dst: &Path) -> std::io::Result<ChunkRepairStat
     let mut pkt = [0u8; PACKET_SIZE];
 
     loop {
-        let n = reader.read(&mut buf[leftover..])?;
+        let n = read_non_eintr(&mut input, &mut buf[leftover..])?;
         let total = leftover + n;
         if total < PACKET_SIZE {
-            break;
+            if n == 0 {
+                break;
+            }
+            leftover = total;
+            continue;
         }
         let start = if !synced {
             synced = true;
@@ -546,15 +568,16 @@ pub(crate) async fn repair_ts_file_if_needed(path: &Path) -> AppResult<bool> {
         .tempfile_in(parent)
         .map_err(|e| AppError::Custom(format!("创建 TS 修复临时文件失败: {e}")))?;
     let src_path = path.to_path_buf();
-    let tmp_path = temporary.path().to_path_buf();
-    let stats = tokio::task::spawn_blocking(move || stream_repair_file(&src_path, &tmp_path))
+    let out_file = temporary
+        .as_file()
+        .try_clone()
+        .map_err(|e| AppError::Custom(format!("打开 TS 修复临时文件句柄失败: {e}")))?;
+    let stats = tokio::task::spawn_blocking(move || stream_repair_file(&src_path, out_file))
         .await
         .map_err(|e| AppError::Custom(format!("TS 时间戳修复任务异常: {e}")))?
         .map_err(|e| AppError::Custom(format!("TS 时间戳修复失败: {e}")))?;
 
-    let repaired_len = temporary
-        .as_file()
-        .metadata()
+    let repaired_len = std::fs::metadata(temporary.path())
         .map(|m| m.len())
         .unwrap_or(0);
     if repaired_len < PACKET_SIZE as u64 || stats.emitted_pes == 0 {
@@ -808,6 +831,57 @@ mod tests {
         assert!(repair_ts_file_if_needed(&path).await.unwrap());
         assert!(!inspect_ts_file(&path).unwrap().needs_repair());
         // Second call must be a no-op
+        assert!(!repair_ts_file_if_needed(&path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn repairs_large_ts_file_with_jump_past_512kb() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large_broken.ts");
+        let mut raw = Vec::with_capacity(7_000 * PACKET_SIZE);
+        let base = 40_000 * 90_000i64;
+        // Write 4,500 normal packets (~846 KB, well past 2 * IO_BUF_SIZE = 512 KB)
+        for i in 0..4_500i64 {
+            let t = base + i * 3_000;
+            raw.extend_from_slice(&make_pes_packet(256, 0xE0, t, Some(t), Some(t), false, (i & 0x0F) as u8));
+        }
+        // Inject 10 stale replayed packets (-5s backward)
+        for i in 0..10i64 {
+            let t = base + (4_500 - 150 + i) * 3_000;
+            raw.extend_from_slice(&make_pes_packet(256, 0xE0, t, Some(t), Some(t), false, 0));
+        }
+        // Inject +20s forward gap followed by 2,490 normal packets (~468 KB more; total ~1.31 MB)
+        let after_gap = base + 4_500 * 3_000 + 20 * 90_000;
+        for i in 0..2_490i64 {
+            let t = after_gap + i * 3_000;
+            raw.extend_from_slice(&make_pes_packet(
+                256,
+                0xE0,
+                t,
+                Some(t),
+                Some(t),
+                i == 0,
+                (i & 0x0F) as u8,
+            ));
+        }
+        assert!(raw.len() > IO_BUF_SIZE * 4);
+        std::fs::write(&path, &raw).unwrap();
+
+        let before = inspect_ts_file(&path).unwrap();
+        assert_eq!(before.pes_packets, 7_000);
+        assert!(before.backward_jumps > 0);
+        assert!(before.non_monotonic_pes > 0);
+        assert!(before.forward_gaps > 0);
+        assert!(before.discontinuity_flags > 0);
+        assert!(before.needs_repair());
+
+        assert!(repair_ts_file_if_needed(&path).await.unwrap());
+
+        let repaired_len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(repaired_len, 6_990 * PACKET_SIZE);
+        let after = inspect_ts_file(&path).unwrap();
+        assert_eq!(after.pes_packets, 6_990);
+        assert!(!after.needs_repair());
         assert!(!repair_ts_file_if_needed(&path).await.unwrap());
     }
 }

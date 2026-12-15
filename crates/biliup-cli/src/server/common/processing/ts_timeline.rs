@@ -244,7 +244,7 @@ impl TsTimelineRepairer {
                     self.out_offset = (self.out_high_water + REBASE_STEP) - u_dts;
                 } else if u_dts > self.raw_high_water {
                     self.raw_high_water = u_dts;
-                    self.raw_ref = Some(raw_dts);
+                    self.raw_ref = Some(u_dts);
                 }
 
                 let out_dts = u_dts + self.out_offset;
@@ -429,10 +429,10 @@ pub(crate) fn inspect_ts_file(path: &Path) -> std::io::Result<TsInspection> {
                     } else if gap > FORWARD_GAP_INSPECT {
                         inspection.forward_gaps += 1;
                         raw_high_water = u_dts;
-                        raw_ref = Some(raw_dts);
+                        raw_ref = Some(u_dts);
                     } else if u_dts > raw_high_water {
                         raw_high_water = u_dts;
-                        raw_ref = Some(raw_dts);
+                        raw_ref = Some(u_dts);
                     }
                     if let Some(&prev) = last_pid_dts.get(&pid)
                         && delta33(raw_dts, prev) <= 0

@@ -9,6 +9,7 @@
 mod index_tap;
 
 use crate::server::common::construct_headers;
+use crate::server::common::processing::ts_timeline::TsTimelineRepairer;
 use crate::server::common::util::{media_ext_from_url, parse_segment_time};
 use crate::server::core::downloader::{DownloadConfig, DownloadStatus, SegmentEvent, SegmentInfo};
 use crate::server::errors::{AppError, AppResult};
@@ -426,7 +427,7 @@ async fn run_pipeline<'a, P, W>(
 ) -> Result<WriterStats, String>
 where
     P: PipelineProvider,
-    P::Item: index_tap::Indexable + Send + 'static,
+    P::Item: PostPipelineFilter + index_tap::Indexable + Send + 'static,
     W: ProtocolWriter<Item = P::Item>,
 {
     let context = Arc::new(StreamerContext::new(token));
@@ -436,6 +437,7 @@ where
         output_rx,
         tasks,
     } = spawn_pipeline(provider.build_pipeline(), spec);
+    let output_rx = P::Item::filter_output(output_rx, common.max_file_size, CHANNEL_SIZE);
     let output_rx = match index_queue {
         Some(queue) => index_tap::forward(output_rx, queue, CHANNEL_SIZE),
         None => output_rx,
@@ -485,6 +487,88 @@ where
         Err(RunCompletionError::Writer(e)) => Err(format!("writer: {e}")),
         Err(RunCompletionError::Pipeline(e)) => Err(format!("pipeline: {e}")),
     }
+}
+
+/// 管线输出到 `index_tap` / `writer` 之前的轻量化容器级修整：
+/// FLV 已由 `flv_fix::TimingRepair` 修正时间戳；HLS TS 则在此处实时消除
+/// CDN 回放重复片、时间戳倒退、跨缺口大跳变与 33 位回绕，避免 B 站 21588 拒稿。
+trait PostPipelineFilter: Sized + Send + 'static {
+    fn filter_output(
+        upstream: pipeline_common::PipelineReceiver<Self>,
+        _max_file_size: u64,
+        _capacity: usize,
+    ) -> pipeline_common::PipelineReceiver<Self> {
+        upstream
+    }
+}
+
+impl PostPipelineFilter for FlvData {}
+
+impl PostPipelineFilter for HlsData {
+    fn filter_output(
+        upstream: pipeline_common::PipelineReceiver<Self>,
+        max_file_size: u64,
+        capacity: usize,
+    ) -> pipeline_common::PipelineReceiver<Self> {
+        forward_hls_ts_repair(upstream, max_file_size, capacity)
+    }
+}
+
+fn forward_hls_ts_repair(
+    mut upstream: pipeline_common::PipelineReceiver<HlsData>,
+    max_file_size: u64,
+    capacity: usize,
+) -> pipeline_common::PipelineReceiver<HlsData> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<HlsData, PipelineError>>(capacity);
+    tokio::spawn(async move {
+        let mut repairer = TsTimelineRepairer::new();
+        let mut bytes_in_file: u64 = 0;
+        while let Some(item) = upstream.recv().await {
+            let item = match item {
+                Ok(HlsData::EndMarker(reason)) => {
+                    repairer.reset_segment();
+                    bytes_in_file = 0;
+                    Ok(HlsData::EndMarker(reason))
+                }
+                Ok(mut hls_item @ HlsData::TsData(_)) => {
+                    let raw_len = hls_item.size() as u64;
+                    if max_file_size > 0
+                        && bytes_in_file > 0
+                        && bytes_in_file.saturating_add(raw_len) > max_file_size
+                    {
+                        repairer.reset_segment();
+                        bytes_in_file = 0;
+                    }
+                    let Some(slot) = hls_item.data_mut() else {
+                        continue;
+                    };
+                    let (repaired, stats) = repairer.repair_chunk(slot);
+                    if stats.dropped_pes > 0 || stats.rebased > 0 {
+                        warn!(
+                            dropped_pes = stats.dropped_pes,
+                            rebased = stats.rebased,
+                            emitted_pes = stats.emitted_pes,
+                            "mesio HLS TS 时间戳跳变/回退已实时无损修正"
+                        );
+                    }
+                    if stats.emitted_pes == 0 && stats.dropped_pes > 0 {
+                        continue;
+                    }
+                    if repaired.is_empty() {
+                        continue;
+                    }
+                    bytes_in_file = bytes_in_file.saturating_add(repaired.len() as u64);
+                    *slot = repaired;
+                    Ok(hls_item)
+                }
+                other => other,
+            };
+            if tx.send(item).await.is_err() {
+                break;
+            }
+        }
+    });
+    pipeline_common::PipelineReceiver::from_items(rx)
 }
 
 /// 把一个 mesio FLV 条目旁路给直播预览，重新编成与 FLV 文件一致的字节排列。

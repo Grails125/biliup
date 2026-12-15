@@ -261,6 +261,9 @@ pub(crate) async fn repair_file_if_needed(path: &Path) -> AppResult<bool> {
         .acquire()
         .await
         .map_err(|_| AppError::Custom("音频修复队列已关闭".into()))?;
+    if super::ts_timeline::repair_ts_file_if_needed(path).await? {
+        return Ok(true);
+    }
     let before = FileIdentity::read(path)?;
     let audio = inspect_file(path).await?;
     let AudioEncoding::RepairAac {

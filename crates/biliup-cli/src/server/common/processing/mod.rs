@@ -7,6 +7,7 @@ pub mod gpu;
 pub mod masking;
 pub mod model;
 pub mod transcode;
+pub mod ts_timeline;
 use crate::server::config::{Config, ConfigPatch};
 use crate::server::infrastructure::models::hook_step::HookStep;
 

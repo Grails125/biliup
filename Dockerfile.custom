@@ -20,6 +20,8 @@ RUN set -eux; \
 RUN set -eux; \
 	cargo test --locked -p biliup-cli --lib upload_observation; \
 	cargo test --locked -p biliup-cli --lib permissions; \
+	cargo test --locked -p biliup-cli --lib ts_timeline; \
+	cargo test --locked -p biliup-cli --lib mesio; \
 	cargo build --locked --release -p biliup-cli --bin biliup
 
 # Reuse upstream runtime image (Python + yt-dlp + streamlink + ffmpeg + VAAPI)

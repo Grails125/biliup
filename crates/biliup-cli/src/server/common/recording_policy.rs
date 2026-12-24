@@ -30,6 +30,9 @@ pub enum Rejection {
     OutOfTimeRange,
     /// 房间标题命中了排除关键词
     ExcludedKeyword(String),
+    YoutubeLoginRequired { live: bool },
+    YoutubeLiveUnavailable,
+    YoutubeCheckFailed,
 }
 
 impl Rejection {
@@ -41,6 +44,10 @@ impl Rejection {
         match self {
             Rejection::OutOfTimeRange => "OutOfSchedule",
             Rejection::ExcludedKeyword(_) => "TitleExcluded",
+            Rejection::YoutubeLoginRequired { live: true } => "YoutubeLiveLoginRequired",
+            Rejection::YoutubeLoginRequired { live: false } => "YoutubeLoginRequired",
+            Rejection::YoutubeLiveUnavailable => "YoutubeLiveUnavailable",
+            Rejection::YoutubeCheckFailed => "YoutubeCheckFailed",
         }
     }
 }
@@ -49,6 +56,9 @@ impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Rejection::OutOfTimeRange => f.write_str("不在录制时间范围内"),
+            Rejection::YoutubeLoginRequired { .. } => f.write_str("YouTube 要求登录验证"),
+            Rejection::YoutubeLiveUnavailable => f.write_str("YouTube 已开播，直播流不可用"),
+            Rejection::YoutubeCheckFailed => f.write_str("YouTube 检测失败"),
             Rejection::ExcludedKeyword(keyword) => {
                 write!(f, "房间标题命中排除关键词 {keyword:?}")
             }

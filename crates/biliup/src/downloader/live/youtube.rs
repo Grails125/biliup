@@ -125,7 +125,9 @@ impl YoutubeLive {
         let info = if is_rss_url(&self.url) {
             self.fetch_rss_entries().await?
         } else {
-            self.extract_info(&self.url, true).await?
+            // /live redirects to a watch page. A flat URL entry may have no
+            // live_status yet, so resolve it before applying the live-only filter.
+            self.extract_info(&self.url, !self.live_url).await?
         };
 
         let Some(info) = info else {
@@ -141,7 +143,7 @@ impl YoutubeLive {
         };
         let selection = self.selection(&entry);
         if selection.is_live && selection.stream_url.is_none() {
-            return Ok(LiveStatus::Offline);
+            return Err(LiveError::YoutubeLiveUnavailable);
         }
 
         let raw_stream_url = selection
@@ -198,6 +200,7 @@ impl YoutubeLive {
     async fn extract_info(&self, url: &str, flat: bool) -> LiveResult<Option<Value>> {
         let mut command = tools::command("yt-dlp");
         command
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .arg("--dump-single-json")
             .arg("--skip-download")
@@ -215,15 +218,66 @@ impl YoutubeLive {
             command.arg("--cookies").arg(cookie_file);
         }
 
-        let output = command.arg(url).output().await.map_err(|err| {
+        let output = command.arg("--").arg(url).output().await.map_err(|err| {
             LiveError::custom(format!("运行 yt-dlp 失败，请确认已安装并在 PATH 中: {err}"))
         })?;
 
         if !output.status.success() {
+            // Never log yt-dlp stderr: it may contain signed URLs and cookie paths.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not currently live") {
+                return Ok(None);
+            }
+            if login_required(&stderr) || stderr.contains("No video formats found") {
+                let live = match streams_tab(url) {
+                    Some(tab) => self.public_live_status(&tab, &stderr).await,
+                    None => false,
+                };
+                if login_required(&stderr) {
+                    return Err(LiveError::YoutubeLoginRequired { live });
+                }
+                if live {
+                    return Err(LiveError::YoutubeLiveUnavailable);
+                }
+            }
+            if url == self.url {
+                return Err(LiveError::custom(format!(
+                    "YouTube 提取失败 ({})",
+                    output.status
+                )));
+            }
             return Ok(None);
         }
 
         parse_ytdlp_stdout(&output.stdout)
+    }
+
+    // A public channel listing can confirm a broadcast but cannot authorize a
+    // download. Never hand a watch URL to an HLS recorder as if it were a stream.
+    async fn public_live_status(&self, tab: &str, stderr: &str) -> bool {
+        let mut command = tools::command("yt-dlp");
+        command.kill_on_drop(true).stdin(Stdio::null()).args([
+            "--flat-playlist",
+            "--playlist-end",
+            "10",
+            "--dump-single-json",
+            "--skip-download",
+            "--no-warnings",
+            "--extractor-retries",
+            "0",
+            "--",
+            tab,
+        ]);
+        let Ok(Ok(output)) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), command.output()).await
+        else {
+            return false;
+        };
+        output.status.success()
+            && parse_ytdlp_stdout(&output.stdout)
+                .ok()
+                .flatten()
+                .is_some_and(|tab| listing_confirms_live(&tab, stderr))
     }
 
     async fn archive_ids(&self) -> HashSet<String> {
@@ -538,7 +592,38 @@ fn string_field(entry: &Value, keys: &[&str]) -> Option<String> {
 }
 
 fn is_youtube_live_url(url: &str) -> bool {
-    url.trim_end_matches('/').ends_with("/live")
+    url::Url::parse(url).is_ok_and(|url| url.path().trim_end_matches('/').ends_with("/live"))
+}
+
+fn streams_tab(url: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    let prefix = url.path().trim_end_matches('/').strip_suffix("/live")?;
+    if prefix.is_empty() {
+        return None;
+    }
+    url.set_path(&format!("{prefix}/streams"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
+}
+
+fn login_required(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    text.contains("sign in to confirm")
+        || text.contains("login required")
+        || text.contains("sign in to view")
+}
+
+fn listing_confirms_live(tab: &Value, stderr: &str) -> bool {
+    let Some(entries) = tab.get("entries").and_then(Value::as_array) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry["live_status"] == "is_live"
+            && entry["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && stderr.contains(&format!("[youtube] {id}:")))
+    })
 }
 
 /// 判断是否为 YouTube RSS 订阅链接。
@@ -749,6 +834,33 @@ mod tests {
             max_videosize: None,
             youtube_danmaku: false,
         }
+    }
+
+    #[test]
+    fn youtube_login_is_not_offline_and_requires_the_same_live_video() {
+        let message = "ERROR: [youtube] AErNZsegw1Y: Sign in to confirm you’re not a bot";
+        assert!(login_required(message));
+        assert!(!login_required("The channel is not currently live"));
+        let mut tab = json!({"entries":[
+            {"id":"next","live_status":"is_upcoming"},
+            {"id":"AErNZsegw1Y","live_status":"is_live"},
+            {"id":"other","live_status":"is_live"}
+        ]});
+        assert!(listing_confirms_live(&tab, message));
+        tab["entries"][1]["live_status"] = json!("was_live");
+        assert!(!listing_confirms_live(&tab, message));
+        assert!(!listing_confirms_live(&Value::Null, message));
+    }
+
+    #[test]
+    fn youtube_channel_live_url_handles_query_and_trailing_slash() {
+        let url = "https://www.youtube.com/@Ado1024/live/?si=example#share";
+        assert!(is_youtube_live_url(url));
+        assert_eq!(
+            streams_tab(url).as_deref(),
+            Some("https://www.youtube.com/@Ado1024/streams")
+        );
+        assert!(streams_tab("https://www.youtube.com/watch?v=AErNZsegw1Y").is_none());
     }
 
     #[test]

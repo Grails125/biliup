@@ -111,7 +111,7 @@ pub(super) async fn streamer_responses(
         // 时间类条件按当前时钟实时算，不依赖监控循环轮到这个房间，因此不会过期；
         // 依赖房间标题的结论来自最近一次探测。正在录制时不覆盖。
         let status = match rejection_status(&x, option.map(AsRef::as_ref)) {
-            Some(reason) if status != "Working" => reason.to_string(),
+            Some(reason) if status != "Working" && status != "Pause" => reason.to_string(),
             _ => status,
         };
         let (live_bytes_per_sec, live_media, preview) = match live {
@@ -1626,6 +1626,16 @@ mod recording_policy_status_tests {
             Some("TitleExcluded")
         );
 
+        worker.set_rejection(Some(Rejection::YoutubeLoginRequired { live: true }));
+        assert_eq!(
+            rejection_status(&streamer, Some(&worker)),
+            Some("YoutubeLiveLoginRequired")
+        );
+        worker.set_rejection(Some(Rejection::YoutubeLoginRequired { live: false }));
+        assert_eq!(
+            rejection_status(&streamer, Some(&worker)),
+            Some("YoutubeLoginRequired")
+        );
         // 探测结果推翻后清空
         worker.set_rejection(None);
         assert_eq!(rejection_status(&streamer, Some(&worker)), None);

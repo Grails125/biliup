@@ -7,7 +7,7 @@ use crate::server::infrastructure::connection_pool::ConnectionPool;
 use crate::server::infrastructure::context::{Context, Stage, Worker, WorkerStatus};
 use crate::server::workbench;
 use async_channel::Sender;
-use biliup::downloader::live::{LivePlugin, LiveStatus};
+use biliup::downloader::live::{LiveError, LivePlugin, LiveStatus};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, RwLock};
@@ -309,7 +309,15 @@ impl Monitor {
             }
             Err(e) => {
                 drop(download_slot);
-                room.set_rejection(None);
+                use recording_policy::Rejection;
+                room.set_rejection(match &e {
+                    LiveError::YoutubeLoginRequired { live } => {
+                        Some(Rejection::YoutubeLoginRequired { live: *live })
+                    }
+                    LiveError::YoutubeLiveUnavailable => Some(Rejection::YoutubeLiveUnavailable),
+                    _ if plugin.name() == "Youtube" => Some(Rejection::YoutubeCheckFailed),
+                    _ => None,
+                });
                 self.wake_worker(&room).await;
                 error!(e=?e, ctx=room.get_streamer().url,"检查直播间出错")
             }

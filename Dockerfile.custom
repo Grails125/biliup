@@ -20,12 +20,38 @@ RUN set -eux; \
 RUN set -eux; \
 	cargo test --locked -p biliup-cli --lib upload_observation; \
 	cargo test --locked -p biliup-cli --lib part_title; \
+	cargo test --locked -p biliup-cli --lib recording_policy_status_tests; \
 	cargo test --locked -p biliup-cli --lib permissions; \
 	cargo test --locked -p biliup-cli --lib ts_timeline; \
 	cargo test --locked -p biliup-cli --lib mesio; \
+	cargo test --locked -p biliup --features cli --lib downloader::live::youtube; \
 	cargo build --locked --release -p biliup-cli --bin biliup
 
 # Reuse upstream runtime image (Python + yt-dlp + streamlink + ffmpeg + VAAPI)
 FROM ghcr.io/biliup/caution:v1.3.8
+# YouTube extraction and the optional ytarchive recorder (linux/amd64).
+RUN python3 -m pip install --disable-pip-version-check --no-cache-dir --no-deps \
+    yt-dlp==2026.12.12 yt-dlp-ejs==0.9.0
+RUN python3 - <<'PY'
+import hashlib, os, shutil, tempfile, urllib.request, zipfile
+
+for tool, source, checksum in [
+    ("deno", "denoland/deno/releases/download/v2.9.10/deno-x86_64-unknown-linux-gnu.zip",
+     "8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63"),
+    ("ytarchive", "Kethsar/ytarchive/releases/download/v0.5.0/ytarchive_linux_amd64.zip",
+     "2ccc943506a9644208688371d2355148e252ad0b108aa70ee767912bee1d49c6"),
+]:
+    with tempfile.TemporaryFile() as archive:
+        with urllib.request.urlopen("https://github.com/" + source, timeout=90) as response:
+            shutil.copyfileobj(response, archive)
+        archive.seek(0)
+        if hashlib.file_digest(archive, "sha256").hexdigest() != checksum:
+            raise RuntimeError(f"Invalid checksum for {tool}")
+        target = "/usr/local/bin/" + tool
+        with zipfile.ZipFile(archive) as z, z.open(tool) as src, open(target, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        os.chmod(target, 0o755)
+PY
+RUN yt-dlp --version && ytarchive --version && deno --version
 COPY --from=binary-builder /biliup/target/release/biliup /usr/local/bin/biliup
 COPY --from=binary-builder /biliup/crates/biliup-cli/assets/render-tools /usr/local/bin/render-tools

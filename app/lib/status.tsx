@@ -45,6 +45,10 @@ export function streamerStatusMeta(status?: string): StatusVisual {
   if (status === PENDING_STATUS) return { label: '检测中', cls: 'badgeIdle' }
   if (status === OUT_OF_SCHEDULE) return { label: '非录播时间', cls: 'badgeIdle' }
   if (status === TITLE_EXCLUDED) return { label: '标题已排除', cls: 'badgePause' }
+  if (status === 'YoutubeLiveLoginRequired') return { label: '直播中 · 需登录', cls: 'badgePause' }
+  if (status === 'YoutubeLoginRequired') return { label: '需登录验证', cls: 'badgePause' }
+  if (status === 'YoutubeLiveUnavailable') return { label: '直播中 · 无可用流', cls: 'badgePause' }
+  if (status === 'YoutubeCheckFailed') return { label: '检测失败', cls: 'badgePause' }
   if (isPaused(status)) return { label: '已暂停', cls: 'badgePause' }
   return { label: '未开播', cls: 'badgeIdle' }
 }

@@ -57,6 +57,10 @@ pub type LiveResult<T> = Result<T, LiveError>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LiveError {
+    #[error("YouTube 要求登录验证，请检查 YouTube Cookie 文件（已确认开播: {live}）")]
+    YoutubeLoginRequired { live: bool },
+    #[error("YouTube 已开播，但没有可用的直播流")]
+    YoutubeLiveUnavailable,
     #[error("{0}")]
     Custom(String),
     #[error(transparent)]

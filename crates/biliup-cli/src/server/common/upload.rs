@@ -52,6 +52,18 @@ pub(crate) struct UploadedVideos {
     pub(crate) paths: Vec<PathBuf>,
 }
 
+impl UploadedVideos {
+    pub(crate) async fn name_parts(&mut self, ctx: &Context, existing_parts: usize) {
+        super::part_title::apply(
+            &mut self.videos,
+            &self.part_paths,
+            existing_parts,
+            Some((ctx.pool(), Some(ctx.id()))),
+        )
+        .await;
+    }
+}
+
 pub async fn process_with_upload<F>(
     rx: Inspect<Receiver<SegmentInfo>, F>,
     ctx: &Context,
@@ -140,7 +152,7 @@ where
         .segment_processor
         .clone()
         .unwrap_or_default();
-    let uploaded_videos = pipeline_upload_videos(rx, &segment_processors, ctx, |path| {
+    let mut uploaded_videos = pipeline_upload_videos(rx, &segment_processors, ctx, |path| {
         let upload_context = &upload_context;
         async move {
             let context = upload_context
@@ -156,6 +168,7 @@ where
 
     // 4. 提交到B站
     if !uploaded_videos.videos.is_empty() {
+        uploaded_videos.name_parts(ctx, 0).await;
         let upload_context = upload_context
             .get()
             .expect("uploaded files have an upload context");

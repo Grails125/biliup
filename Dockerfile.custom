@@ -19,6 +19,7 @@ RUN set -eux; \
 	echo "de6c18832938afc99caf132b39d6a30a19bac7f2e812e28db2535b4608d27551  $dir/NotoEmoji.ttf" | sha256sum -c -
 RUN set -eux; \
 	cargo test --locked -p biliup-cli --lib upload_observation; \
+	cargo test --locked -p biliup-cli --lib part_title; \
 	cargo test --locked -p biliup-cli --lib permissions; \
 	cargo test --locked -p biliup-cli --lib ts_timeline; \
 	cargo test --locked -p biliup-cli --lib mesio; \

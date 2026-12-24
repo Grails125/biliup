@@ -75,6 +75,7 @@ impl Drop for SyncSession {
 
 struct PendingSegment {
     seq: u64,
+    title: String,
     file: Option<PathBuf>,
     pump: PumpResult,
     upload: JoinHandle<AppResult<UploadedStream>>,
@@ -451,6 +452,7 @@ async fn record_segments(
         };
         empty_retries = 0;
 
+        let started = chrono::Local::now().time();
         let parcel = upload_ctx
             .line
             .pre_upload_stream(&upload_ctx.bilibili, &file_name, total_size)
@@ -485,6 +487,7 @@ async fn record_segments(
         let pump = segment
             .pump(chunk_size, total_size, path.as_ref(), tx, token)
             .await;
+        let ended = chrono::Local::now().time();
         let _ = downloader.stop().await;
         let pump = match pump {
             Ok(pump) => pump,
@@ -526,6 +529,7 @@ async fn record_segments(
 
         pending.push_back(PendingSegment {
             seq: next_seq,
+            title: super::part_title::title(next_seq as usize, started, ended),
             file: path,
             pump,
             upload,
@@ -604,7 +608,7 @@ async fn finish_pending(
         Ok(_) => Err(AppError::Custom("预传未完成或长度不一致".into()).into()),
         Err(error) => Err(error),
     };
-    let video = match result {
+    let mut video = match result {
         Ok(video) => video,
         Err(error) => {
             if let Some(obs) = &work.observation {
@@ -617,6 +621,7 @@ async fn finish_pending(
             upload_single_file(path, upload_ctx).await?
         }
     };
+    video.title = Some(work.title);
     Ok(ReadySegment {
         seq: work.seq,
         file: work.file,

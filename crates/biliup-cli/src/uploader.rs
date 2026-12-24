@@ -1,4 +1,5 @@
 use crate::UploadLine;
+use crate::server::common::part_title;
 use crate::server::errors::{AppError, AppResult};
 use crate::upload_lock::UploadLock;
 use biliup::client::StatelessClient;
@@ -190,6 +191,7 @@ pub async fn upload_by_command(
     }
     cover_up(&mut studio, &bili).await?;
     studio.videos = upload(&video_path, &bili, line, limit, chunk_size).await?;
+    part_title::apply(&mut studio.videos, &video_path, 0, None).await;
 
     match submit {
         SubmitOption::BCutAndroid => bili
@@ -244,6 +246,7 @@ pub async fn upload_by_config(
             chunk_size_override.or(config.chunk_size),
         )
         .await?;
+        part_title::apply(&mut studio.videos, &paths, 0, None).await;
         // 命令行参数优先，如果没有提供则使用配置文件中的设置
         let submit_option = submit_override.clone().unwrap_or(config.submit.clone());
         match submit_option {
@@ -286,6 +289,7 @@ pub async fn append(
         .studio_data(&vid, proxy)
         .await
         .change_context_lazy(|| AppError::Unknown)?;
+    part_title::apply(&mut uploaded_videos, &video_path, studio.videos.len(), None).await;
     studio.videos.append(&mut uploaded_videos);
     match submit {
         SubmitOption::App => bilibili

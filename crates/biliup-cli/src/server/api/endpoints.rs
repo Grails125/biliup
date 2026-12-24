@@ -1325,7 +1325,7 @@ pub async fn post_uploads(
             }
             res = guard.scope(async {
                 guard.observation().phase("initializing");
-                let (bilibili, videos) = upload(
+                let (bilibili, mut videos) = upload(
                     upload_config
                         .user_cookie
                         .as_deref()
@@ -1337,6 +1337,9 @@ pub async fn post_uploads(
                 )
                 .await?;
                 if !videos.is_empty() {
+                    crate::server::common::part_title::apply(
+                        &mut videos, &files, 0, Some((&pool, None)),
+                    ).await;
                     let recorder = Recorder::new(
                         upload_config.title.clone(),
                         StreamerInfo::new(

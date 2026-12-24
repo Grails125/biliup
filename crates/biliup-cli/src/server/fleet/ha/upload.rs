@@ -16,7 +16,7 @@ use super::agent::Standby;
 use super::primary::{Begin, Primary, Resume};
 use super::wire::SkipReason;
 use crate::server::common::upload::{
-    UploadContext, build_studio, edit_to_bilibili, execute_postprocessor,
+    UploadContext, UploadedVideos, build_studio, edit_to_bilibili, execute_postprocessor,
     initialize_upload_context, pipeline_upload_videos, submit_to_bilibili,
     upload_single_file_with_progress,
 };
@@ -208,11 +208,12 @@ where
 {
     let session = Session::login(ctx, upload_config).await?;
     let processors = segment_processors(ctx);
-    let uploaded =
+    let mut uploaded =
         pipeline_upload_videos(rx, &processors, ctx, |path| session.upload(path, bytes)).await?;
     if uploaded.videos.is_empty() {
         return Err(AppError::Custom("没有一个分段上传成功".into()).into());
     }
+    uploaded.name_parts(ctx, 0).await;
     if !primary.may_submit(key) {
         return Ok(Submitted::Fenced);
     }
@@ -247,7 +248,7 @@ pub(crate) async fn run_standby(
     let session = Session::login(ctx, &upload_config).await?;
     let processors = segment_processors(ctx);
     let bytes = AtomicU64::new(0);
-    let uploaded =
+    let mut uploaded =
         pipeline_upload_videos(futures::stream::iter(segments), &processors, ctx, |path| {
             session.upload(path, &bytes)
         })
@@ -255,6 +256,7 @@ pub(crate) async fn run_standby(
     if uploaded.videos.is_empty() {
         return Err(AppError::Custom("没有一个分段上传成功".into()).into());
     }
+    uploaded.name_parts(ctx, 0).await;
     if !standby.begin_submit(id) {
         return Ok(Submitted::Fenced);
     }
@@ -291,7 +293,7 @@ pub(crate) async fn run_append(
     let session = Session::login(ctx, &upload_config).await?;
     let processors = segment_processors(ctx);
     let bytes = AtomicU64::new(0);
-    let uploaded =
+    let mut uploaded =
         pipeline_upload_videos(futures::stream::iter(segments), &processors, ctx, |path| {
             session.upload(path, &bytes)
         })
@@ -302,7 +304,7 @@ pub(crate) async fn run_append(
     if !standby.begin_submit(id) {
         return Ok(Submitted::Fenced);
     }
-    session.append(ctx, bvid, uploaded.videos).await?;
+    session.append(ctx, bvid, &mut uploaded).await?;
     crate::server::common::upload::remember_parts(
         ctx,
         bvid,
@@ -664,7 +666,7 @@ impl Session {
     }
 
     /// 取回已有稿件、把新的分 P 接在后面再编辑提交（与 `biliup append` 同一做法）
-    async fn append(&self, ctx: &Context, bvid: &str, mut videos: Vec<Video>) -> AppResult<()> {
+    async fn append(&self, ctx: &Context, bvid: &str, uploaded: &mut UploadedVideos) -> AppResult<()> {
         match self {
             Session::Real(context) => {
                 let mut studio = context
@@ -672,13 +674,14 @@ impl Session {
                     .studio_data(&Vid::Bvid(bvid.to_string()), None)
                     .await
                     .change_context(AppError::Unknown)?;
-                studio.videos.append(&mut videos);
+                uploaded.name_parts(ctx, studio.videos.len()).await;
+                studio.videos.append(&mut uploaded.videos);
                 let submit_api = ctx.config().submit_api.clone();
                 edit_to_bilibili(&context.bilibili, &studio, submit_api.as_deref()).await?;
                 Ok(())
             }
             #[cfg(test)]
-            Session::Double(double) => double.append(bvid, &videos),
+            Session::Double(double) => double.append(bvid, &uploaded.videos),
         }
     }
 }
